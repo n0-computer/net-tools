@@ -1091,6 +1091,14 @@ impl UdpSender {
         Self { socket, fut: None }
     }
 
+    /// The maximum number of segments that can be sent in a single [`noq_udp::Transmit`].
+    ///
+    /// Reads the underlying socket's current value, see [`UdpSocket::max_gso_segments`]. It can
+    /// drop after the sender is created, e.g. to 1 when the kernel refuses a segmented send.
+    pub fn max_transmit_segments(&self) -> NonZeroUsize {
+        self.socket.max_gso_segments()
+    }
+
     /// Async sending
     pub fn send<'a, 'b>(&self, transmit: &'a noq_udp::Transmit<'b>) -> SendFutNoq<'a, 'b> {
         SendFutNoq {
