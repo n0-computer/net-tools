@@ -32,7 +32,7 @@ jobs:
 
   min-crates:
     name: Min Crates
-    uses: "n0-computer/workflows/.github/workflows/minimal-crates.yaml@a52bc33bbea33b946494903381e866a0e9b6bf04" # v2.0.0
+    uses: "n0-computer/workflows/.github/workflows/minimal-crates.yaml@v2"
 
   cross_build:
     name: Cross Build Only
