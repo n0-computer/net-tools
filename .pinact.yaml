@@ -15,11 +15,5 @@ rules:
           ActionName == "arqu/setup-ndk"
   - ignore: true
     conditions:
-      # fork of obi1kenobi/cargo-semver-checks-action; check whether the
-      # baseline feature landed upstream.
-      - expr: |
-          ActionName == "n0-computer/cargo-semver-checks-action"
-  - min_age: 0
-    conditions:
       - expr: |
           ActionRepoOwner == "n0-computer"
