@@ -8,11 +8,13 @@ use std::{
     net::SocketAddr,
     num::NonZeroUsize,
     pin::Pin,
-    sync::{Arc, RwLock, RwLockReadGuard, TryLockError, atomic::AtomicBool},
+    sync::{Arc, Mutex, RwLock, RwLockReadGuard, TryLockError, atomic::AtomicBool},
     task::{Context, Poll},
+    time::Duration,
 };
 
 use atomic_waker::AtomicWaker;
+use n0_future::time::Instant;
 use noq_udp::Transmit;
 use tokio::io::Interest;
 use tracing::{debug, trace, warn};
@@ -27,6 +29,33 @@ pub struct UdpSocket {
     send_waker: AtomicWaker,
     /// Set to true, when an error occurred, that means we need to rebind the socket.
     is_broken: AtomicBool,
+    /// The retries that follow a failed [`UdpSocket::rebind`], if any.
+    rebind_retry: Mutex<Option<RebindRetry>>,
+}
+
+/// How long sends and recvs keep retrying a failed [`UdpSocket::rebind`], and
+/// how much time there is between two attempts.
+///
+/// The window is long enough to outlast an address that is only briefly
+/// unbindable: an interface that is still coming up after wake-up, or a forked
+/// child that has not exec'd yet and still holds a copy of the socket. The
+/// interval keeps a caller that polls in a tight loop from retrying in a tight
+/// loop. No more than 300 attempts are made.
+const REBIND_RETRY_WINDOW: Duration = Duration::from_secs(30);
+const REBIND_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The retries that follow a failed [`UdpSocket::rebind`].
+#[derive(Debug)]
+struct RebindRetry {
+    /// No retries after this: the socket stays closed until the next explicit rebind.
+    until: Instant,
+    /// The next retry happens no earlier than this.
+    not_before: Instant,
+}
+
+/// The error returned for I/O on a closed socket.
+fn socket_closed() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "socket closed")
 }
 
 /// UDP socket read/write buffer size (7MB). The value of 7MB is chosen as it
@@ -190,6 +219,7 @@ impl UdpSocket {
             recv_waker: AtomicWaker::default(),
             send_waker: AtomicWaker::default(),
             is_broken: AtomicBool::new(false),
+            rebind_retry: Mutex::new(None),
         })
     }
 
@@ -205,14 +235,39 @@ impl UdpSocket {
     }
 
     /// Rebind the underlying socket.
+    ///
+    /// If the bind fails the socket stays closed and the error is returned. The
+    /// socket is then also marked broken, as it is after an I/O error, so that
+    /// the next send or recv retries the bind. Those retries are bounded: at
+    /// most every 100 ms, for 30 s. From then on the socket stays closed until
+    /// the next call to this method. [`close`](Self::close) ends the retries.
     pub fn rebind(&self) -> io::Result<()> {
         {
             let mut guard = self.socket.write().unwrap();
-            guard.rebind()?;
+            if let Err(err) = guard.rebind() {
+                // The socket is now closed. Mark it broken, so that the next send
+                // or recv retries the bind: nothing else would, and the socket
+                // stayed closed until the process restarted.
+                let mut retry = self.rebind_retry.lock().unwrap();
+                // A socket that an I/O error marked broken retries for as long
+                // as it is used. Leave that as it is.
+                let broken_by_io_error = self.is_broken() && retry.is_none();
+                if !broken_by_io_error {
+                    let now = Instant::now();
+                    *retry = Some(RebindRetry {
+                        until: now + REBIND_RETRY_WINDOW,
+                        not_before: now,
+                    });
+                }
+                drop(retry);
+                self.mark_broken();
+                return Err(err);
+            }
 
             // Clear errors
             self.is_broken
                 .store(false, std::sync::atomic::Ordering::Release);
+            *self.rebind_retry.lock().unwrap() = None;
 
             drop(guard);
         }
@@ -307,7 +362,15 @@ impl UdpSocket {
 
     /// Closes the socket, and waits for the underlying `libc::close` call to be finished.
     pub async fn close(&self) {
-        let socket = self.socket.write().unwrap().close();
+        let socket = {
+            let mut guard = self.socket.write().unwrap();
+            // A closed socket stays closed: drop a pending rebind retry too, or a
+            // late send or recv would bind a new socket.
+            self.is_broken
+                .store(false, std::sync::atomic::Ordering::Release);
+            *self.rebind_retry.lock().unwrap() = None;
+            guard.close()
+        };
         self.wake_all();
         if let Some((sock, _)) = socket {
             let std_sock = sock.into_std();
@@ -410,12 +473,56 @@ impl UdpSocket {
             return Ok(());
         }
 
+        if self.rebind_retry_over() {
+            // Stop retrying: stay closed until the next explicit `rebind`, as before.
+            self.is_broken
+                .store(false, std::sync::atomic::Ordering::Release);
+            drop(guard);
+            warn!("gave up retrying the rebind; the socket stays closed until the next rebind");
+            return Err(socket_closed());
+        }
+        if !self.rebind_retry_due() {
+            // Leave the socket closed until the next attempt is due.
+            return Err(socket_closed());
+        }
+
         guard.rebind()?;
         self.is_broken
             .store(false, std::sync::atomic::Ordering::Release);
+        *self.rebind_retry.lock().unwrap() = None;
         drop(guard);
         self.wake_all();
         Ok(())
+    }
+
+    /// Whether the time for retrying a failed [`UdpSocket::rebind`] is over. If
+    /// so, the retry is forgotten.
+    fn rebind_retry_over(&self) -> bool {
+        let mut retry = self.rebind_retry.lock().unwrap();
+        let over = retry
+            .as_ref()
+            .is_some_and(|retry| Instant::now() >= retry.until);
+        if over {
+            *retry = None;
+        }
+        over
+    }
+
+    /// Whether a retry of a failed [`UdpSocket::rebind`] is due, in which case
+    /// the one after it is due no earlier than `REBIND_RETRY_INTERVAL` from now.
+    ///
+    /// Sockets that only an I/O error marked broken are always due.
+    fn rebind_retry_due(&self) -> bool {
+        let mut retry = self.rebind_retry.lock().unwrap();
+        let Some(retry) = retry.as_mut() else {
+            return true;
+        };
+        let now = Instant::now();
+        if now < retry.not_before {
+            return false;
+        }
+        retry.not_before = now + REBIND_RETRY_INTERVAL;
+        true
     }
 
     /// Poll for writable
@@ -884,7 +991,7 @@ impl SocketState {
             } => Ok((socket, state)),
             Self::Closed { .. } => {
                 warn!("socket closed");
-                Err(io::Error::new(io::ErrorKind::BrokenPipe, "socket closed"))
+                Err(socket_closed())
             }
         }
     }
@@ -1237,12 +1344,265 @@ mod tests {
     use std::net::Ipv6Addr;
     use std::{
         net::Ipv4Addr,
-        sync::atomic::{AtomicUsize, Ordering},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     use testresult::TestResult;
 
     use super::*;
+
+    /// A failed `rebind` must mark the socket broken so `maybe_rebind` retries
+    /// the bind on the next send/recv; before the fix the error was propagated
+    /// without arming any retry, stranding the socket in `Closed` forever.
+    #[tokio::test]
+    async fn failed_rebind_marks_socket_broken_and_heals() {
+        // Bind on a real loopback address so the state starts Connected.
+        let sock = UdpSocket::bind_local_v4(0).expect("bind loopback");
+        let addr = sock.local_addr().expect("local addr while connected");
+        assert!(!sock.is_broken());
+
+        // Force the rebind to fail: a `Closed` state carrying an address that
+        // can never be bound locally (TEST-NET-3 is not configured anywhere).
+        let unbindable = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 1), 31337));
+        {
+            let mut guard = sock.socket.write().unwrap();
+            *guard = SocketState::Closed {
+                addr: unbindable,
+                configure: None,
+                last_max_gso_segments: NonZeroUsize::MIN,
+                last_gro_segments: NonZeroUsize::MIN,
+                last_may_fragment: false,
+            };
+        }
+        let err = sock.rebind().expect_err("rebind must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrNotAvailable);
+        // The fix: the failure armed the recovery path.
+        assert!(
+            sock.is_broken(),
+            "failed rebind must mark the socket broken"
+        );
+
+        // Heal: point the pending rebind back at the bindable loopback port and
+        // drive the send/recv-side recovery path.
+        {
+            let mut guard = sock.socket.write().unwrap();
+            *guard = SocketState::Closed {
+                addr,
+                configure: None,
+                last_max_gso_segments: NonZeroUsize::MIN,
+                last_gro_segments: NonZeroUsize::MIN,
+                last_may_fragment: false,
+            };
+        }
+        sock.maybe_rebind().expect("rebind succeeds once bindable");
+        assert!(!sock.is_broken(), "socket heals when the rebind succeeds");
+
+        // The healed socket carries I/O again.
+        sock.send_to(b"x", addr)
+            .await
+            .expect("send works after healing");
+    }
+
+    /// A deliberate `close` must not arm the rebind-retry path.
+    #[tokio::test]
+    async fn deliberate_close_stays_closed() {
+        let sock = UdpSocket::bind_local_v4(0).expect("bind loopback");
+        sock.close().await;
+        assert!(!sock.is_broken(), "close must not mark the socket broken");
+        // The recovery path stays a no-op after a deliberate close.
+        sock.maybe_rebind().expect("no rebind armed after close");
+        assert!(sock.local_addr().is_err(), "socket stays closed");
+    }
+
+    /// Binds a loopback socket whose bind hook counts the sockets it creates and
+    /// fails while `fail` is set, which fails every rebind too.
+    ///
+    /// The hook runs right before the address is bound, so failing it puts the
+    /// socket in the same state as a bind that the OS rejects.
+    fn bind_with_failing_hook(
+        fail: &Arc<AtomicBool>,
+        binds: &Arc<AtomicUsize>,
+    ) -> io::Result<UdpSocket> {
+        let fail = fail.clone();
+        let binds = binds.clone();
+        let opts = BindOptions::new().configure_socket(move |_socket, _family| {
+            binds.fetch_add(1, Ordering::SeqCst);
+            if fail.load(Ordering::SeqCst) {
+                Err(io::Error::other("bind refused"))
+            } else {
+                Ok(())
+            }
+        });
+        UdpSocket::bind_with(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), opts)
+    }
+
+    /// A failed rebind is retried by the send and recv paths, but at a limited
+    /// rate: a caller that polls in a tight loop gets one bind attempt per interval.
+    #[tokio::test(start_paused = true)]
+    async fn failed_rebind_is_retried_at_a_limited_rate() -> TestResult {
+        let fail = Arc::new(AtomicBool::new(false));
+        let binds = Arc::new(AtomicUsize::new(0));
+        let sock = bind_with_failing_hook(&fail, &binds)?;
+        let addr = sock.local_addr()?;
+        assert_eq!(binds.load(Ordering::SeqCst), 1);
+
+        // The address becomes unbindable.
+        fail.store(true, Ordering::SeqCst);
+        sock.rebind().expect_err("the rebind fails");
+        assert_eq!(binds.load(Ordering::SeqCst), 2);
+
+        // The next send retries right away, and reports why the bind failed.
+        let err = sock.send_to(b"x", addr).await.expect_err("still failing");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert_eq!(binds.load(Ordering::SeqCst), 3);
+
+        // Until the next attempt is due, sends fail as on any closed socket.
+        for _ in 0..3 {
+            let err = sock
+                .send_to(b"x", addr)
+                .await
+                .expect_err("waiting for the next attempt");
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        }
+        assert_eq!(
+            binds.load(Ordering::SeqCst),
+            3,
+            "no retry before the interval is over"
+        );
+
+        tokio::time::advance(REBIND_RETRY_INTERVAL - Duration::from_millis(1)).await;
+        sock.send_to(b"x", addr)
+            .await
+            .expect_err("still waiting for the next attempt");
+        assert_eq!(binds.load(Ordering::SeqCst), 3);
+
+        // Once it is due, the next send binds again.
+        tokio::time::advance(Duration::from_millis(2)).await;
+        sock.send_to(b"x", addr).await.expect_err("still failing");
+        assert_eq!(binds.load(Ordering::SeqCst), 4);
+
+        // The address is bindable again: the socket heals at the next attempt.
+        fail.store(false, Ordering::SeqCst);
+        tokio::time::advance(REBIND_RETRY_INTERVAL).await;
+        sock.send_to(b"x", addr).await?;
+        assert!(!sock.is_broken());
+        assert_eq!(binds.load(Ordering::SeqCst), 5);
+
+        Ok(())
+    }
+
+    /// The retries of a failed rebind stop once the window is over. From then on
+    /// the socket stays closed until the next explicit rebind, as before.
+    #[tokio::test(start_paused = true)]
+    async fn failed_rebind_retries_stop_after_the_window() -> TestResult {
+        let fail = Arc::new(AtomicBool::new(false));
+        let binds = Arc::new(AtomicUsize::new(0));
+        let sock = bind_with_failing_hook(&fail, &binds)?;
+        let addr = sock.local_addr()?;
+
+        // The address becomes unbindable.
+        fail.store(true, Ordering::SeqCst);
+        sock.rebind().expect_err("the rebind fails");
+        assert_eq!(binds.load(Ordering::SeqCst), 2);
+
+        // Just before the end of the window, a send still retries.
+        tokio::time::advance(REBIND_RETRY_WINDOW - Duration::from_millis(1)).await;
+        sock.send_to(b"x", addr).await.expect_err("still failing");
+        assert_eq!(binds.load(Ordering::SeqCst), 3);
+
+        tokio::time::advance(Duration::from_millis(2)).await;
+        for _ in 0..2 {
+            let err = sock.send_to(b"x", addr).await.expect_err("stays closed");
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        }
+        assert!(!sock.is_broken(), "no retry is pending anymore");
+        assert_eq!(binds.load(Ordering::SeqCst), 3, "no retry after the window");
+
+        // A new failed rebind opens a new window.
+        sock.rebind().expect_err("the rebind fails");
+        assert!(sock.is_broken());
+        assert_eq!(binds.load(Ordering::SeqCst), 4);
+        tokio::time::advance(REBIND_RETRY_WINDOW - Duration::from_millis(1)).await;
+        sock.send_to(b"x", addr).await.expect_err("still failing");
+        assert_eq!(binds.load(Ordering::SeqCst), 5);
+
+        // An explicit rebind recovers the socket.
+        fail.store(false, Ordering::SeqCst);
+        sock.rebind()?;
+        assert!(!sock.is_broken());
+        sock.send_to(b"x", addr).await?;
+        assert_eq!(
+            binds.load(Ordering::SeqCst),
+            6,
+            "a healthy socket does not rebind"
+        );
+
+        Ok(())
+    }
+
+    /// Only a failed explicit rebind is bounded. A socket that an I/O error
+    /// marked broken keeps retrying on every send, for as long as it is used.
+    #[tokio::test(start_paused = true)]
+    async fn io_error_retries_are_unchanged() -> TestResult {
+        let fail = Arc::new(AtomicBool::new(false));
+        let binds = Arc::new(AtomicUsize::new(0));
+        let sock = bind_with_failing_hook(&fail, &binds)?;
+        let addr = sock.local_addr()?;
+        assert_eq!(binds.load(Ordering::SeqCst), 1);
+
+        // The address becomes unbindable, and an I/O error marks the socket broken.
+        fail.store(true, Ordering::SeqCst);
+        sock.mark_broken();
+
+        // Every send retries, without waiting for an interval.
+        for _ in 0..2 {
+            sock.send_to(b"x", addr).await.expect_err("still failing");
+        }
+        assert_eq!(binds.load(Ordering::SeqCst), 3);
+
+        // And without a window.
+        tokio::time::advance(REBIND_RETRY_WINDOW * 2).await;
+        sock.send_to(b"x", addr).await.expect_err("still failing");
+        assert_eq!(binds.load(Ordering::SeqCst), 4);
+        assert!(sock.is_broken());
+
+        fail.store(false, Ordering::SeqCst);
+        sock.send_to(b"x", addr).await?;
+        assert!(
+            !sock.is_broken(),
+            "a socket broken by an I/O error still heals"
+        );
+        assert_eq!(binds.load(Ordering::SeqCst), 5);
+
+        Ok(())
+    }
+
+    /// A closed socket stays closed, also when a rebind retry was pending: a late
+    /// send must not bind a new socket.
+    #[tokio::test]
+    async fn close_after_failed_rebind_stays_closed() -> TestResult {
+        let fail = Arc::new(AtomicBool::new(false));
+        let binds = Arc::new(AtomicUsize::new(0));
+        let sock = bind_with_failing_hook(&fail, &binds)?;
+        let addr = sock.local_addr()?;
+
+        // The address becomes unbindable.
+        fail.store(true, Ordering::SeqCst);
+        sock.rebind().expect_err("the rebind fails");
+        assert!(sock.is_broken());
+
+        // The address is bindable again, but the socket is closed on purpose.
+        fail.store(false, Ordering::SeqCst);
+        sock.close().await;
+
+        assert!(!sock.is_broken(), "close discards the pending retry");
+        let err = sock.send_to(b"x", addr).await.expect_err("stays closed");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(sock.local_addr().is_err());
+        assert_eq!(binds.load(Ordering::SeqCst), 2, "a late send must not bind");
+
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_reconnect() -> TestResult {
