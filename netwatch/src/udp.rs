@@ -362,7 +362,15 @@ impl UdpSocket {
 
     /// Closes the socket, and waits for the underlying `libc::close` call to be finished.
     pub async fn close(&self) {
-        let socket = self.socket.write().unwrap().close();
+        let socket = {
+            let mut guard = self.socket.write().unwrap();
+            // A closed socket stays closed: drop a pending rebind retry too, or a
+            // late send or recv would bind a new socket.
+            self.is_broken
+                .store(false, std::sync::atomic::Ordering::Release);
+            *self.rebind_retry.lock().unwrap() = None;
+            guard.close()
+        };
         self.wake_all();
         if let Some((sock, _)) = socket {
             let std_sock = sock.into_std();
@@ -1565,6 +1573,33 @@ mod tests {
             "a socket broken by an I/O error still heals"
         );
         assert_eq!(binds.load(Ordering::SeqCst), 5);
+
+        Ok(())
+    }
+
+    /// A closed socket stays closed, also when a rebind retry was pending: a late
+    /// send must not bind a new socket.
+    #[tokio::test]
+    async fn close_after_failed_rebind_stays_closed() -> TestResult {
+        let fail = Arc::new(AtomicBool::new(false));
+        let binds = Arc::new(AtomicUsize::new(0));
+        let sock = bind_with_failing_hook(&fail, &binds)?;
+        let addr = sock.local_addr()?;
+
+        // The address becomes unbindable.
+        fail.store(true, Ordering::SeqCst);
+        sock.rebind().expect_err("the rebind fails");
+        assert!(sock.is_broken());
+
+        // The address is bindable again, but the socket is closed on purpose.
+        fail.store(false, Ordering::SeqCst);
+        sock.close().await;
+
+        assert!(!sock.is_broken(), "close discards the pending retry");
+        let err = sock.send_to(b"x", addr).await.expect_err("stays closed");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert!(sock.local_addr().is_err());
+        assert_eq!(binds.load(Ordering::SeqCst), 2, "a late send must not bind");
 
         Ok(())
     }
