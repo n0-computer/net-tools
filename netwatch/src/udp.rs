@@ -477,6 +477,8 @@ impl UdpSocket {
             };
             let (socket, state) = guard.try_get_connected()?;
 
+            // TODO: `send` is deprecated, but `try_send` surfaces all I/O errors, which noq treats as fatal.
+            #[allow(deprecated)]
             let res = socket.try_io(Interest::WRITABLE, || state.send(socket.into(), transmit));
 
             match res {
@@ -507,6 +509,8 @@ impl UdpSocket {
                     return Poll::Pending;
                 }
                 Poll::Ready(Ok(())) => {
+                    // TODO: `send` is deprecated, but `try_send` surfaces all I/O errors, which noq treats as fatal.
+                    #[allow(deprecated)]
                     let res =
                         socket.try_io(Interest::WRITABLE, || state.send(socket.into(), transmit));
                     if let Err(err) = res {
@@ -1104,6 +1108,14 @@ impl UdpSender {
         Self { socket, fut: None }
     }
 
+    /// The maximum number of segments that can be sent in a single [`noq_udp::Transmit`].
+    ///
+    /// Reads the underlying socket's current value, see [`UdpSocket::max_gso_segments`]. It can
+    /// drop after the sender is created, e.g. to 1 when the kernel refuses a segmented send.
+    pub fn max_transmit_segments(&self) -> NonZeroUsize {
+        self.socket.max_gso_segments()
+    }
+
     /// Async sending
     pub fn send<'a, 'b>(&self, transmit: &'a noq_udp::Transmit<'b>) -> SendFutNoq<'a, 'b> {
         SendFutNoq {
@@ -1147,6 +1159,8 @@ impl UdpSender {
             result?;
 
             let (socket, state) = guard.try_get_connected()?;
+            // TODO: `send` is deprecated, but `try_send` surfaces all I/O errors, which noq treats as fatal.
+            #[allow(deprecated)]
             let result = socket.try_io(Interest::WRITABLE, || state.send(socket.into(), transmit));
 
             match result {
@@ -1162,6 +1176,8 @@ impl UdpSender {
     }
 
     /// Best effort sending
+    // TODO: `send` is deprecated, but `try_send` surfaces all I/O errors, which noq treats as fatal.
+    #[allow(deprecated)]
     pub fn try_send(&self, transmit: &noq_udp::Transmit) -> io::Result<()> {
         self.socket.maybe_rebind()?;
 
@@ -1204,6 +1220,8 @@ impl Future for SendFutNoq<'_, '_> {
                     return Poll::Pending;
                 }
                 Poll::Ready(Ok(())) => {
+                    // TODO: `send` is deprecated, but `try_send` surfaces all I/O errors, which noq treats as fatal.
+                    #[allow(deprecated)]
                     let res = socket.try_io(Interest::WRITABLE, || {
                         state.send(socket.into(), self.transmit)
                     });

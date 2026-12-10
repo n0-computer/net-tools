@@ -1,6 +1,6 @@
 [package]
 name = "netwatch"
-version = "0.20.0"
+version = "0.20.3"
 readme = "README.md"
 description = "Cross-platform monitoring for network interface changes"
 license = "MIT OR Apache-2.0"
@@ -42,14 +42,14 @@ tokio = { version = "1", features = ["rt", "net"] }
 
 # netdev is available on all non-embedded, non-wasm platforms
 [target.'cfg(not(any(target_os = "espidf", all(target_family = "wasm", target_os = "unknown"))))'.dependencies]
-netdev = "0.47.0"
+netdev = "0.48.1"
 tokio = { version = "1", features = [
     "fs",
     "io-std",
 ] }
 
-[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
-# msrv fix
+# Minimal crates fixes. These are used for dependency resolution but not for compilation.
+[target.'cfg(false)'.dependencies]
 objc2-core-foundation = "0.3.2"
 objc2-system-configuration = "0.3.2"
 
@@ -79,7 +79,7 @@ testresult = "0.4.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-patchbay = "0.7"
+patchbay = "0.8"
 ctor = "1.0"
 
 # *non*-wasm-in-browser test/dev dependencies
