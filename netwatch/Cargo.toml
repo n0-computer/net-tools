@@ -74,6 +74,12 @@ windows-result = "0.4"
 js-sys = "0.3.83"
 web-sys = { version = "0.3.83", features = ["EventListener", "EventTarget"] }
 
+# wasm-in-browser with UDP provided by the embedding app through webview-sockets
+# (RUSTFLAGS="--cfg webview_sockets")
+[target.'cfg(all(target_family = "wasm", target_os = "unknown", webview_sockets))'.dependencies]
+noq-udp = "1.0.0"
+webview-sockets = { git = "https://github.com/Frando/webview-sockets", branch = "main" }
+
 [dev-dependencies]
 testresult = "0.4.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
