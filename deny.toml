@@ -21,9 +21,7 @@ license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
 # Yanking is how the 2026-08-20 arrayref attack was staged: yank every version
 # satisfying a range so the malicious upload is the only one left.
 yanked = "deny"
-ignore = [
-    "RUSTSEC-2026-0543", # chrono unmaintained
-]
+ignore = []
 
 [sources]
 allow-git = []
