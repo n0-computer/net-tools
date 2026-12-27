@@ -10,6 +10,9 @@ mod actor;
 mod android;
 #[cfg(bsd)]
 mod bsd;
+// The pure FIDL wire-format helpers are also built and tested on other hosts.
+#[cfg(any(fuchsia, test))]
+mod fuchsia;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(any(posix_minimal, illumos))]
