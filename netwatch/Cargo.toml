@@ -35,7 +35,9 @@ tracing = "0.1"
 
 # non-browser dependencies
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
-noq-udp = "1.0.0"
+# Disable default features: noq-udp's `tracing-log` enables `tracing/log` globally
+# via feature unification, and netwatch does not use noq-udp's internal logging.
+noq-udp = { version = "1.0.0", default-features = false }
 libc = "0.2.139"
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["rt", "net"] }
