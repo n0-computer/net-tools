@@ -16,6 +16,8 @@ pub(crate) use ipnet::{Ipv4Net, Ipv6Net};
 use n0_future::time::Instant;
 
 use crate::ip::{LocalAddresses, is_link_local};
+#[cfg(any(netdev, fuchsia))]
+use crate::ip::{is_private, is_private_v6};
 
 // Each platform module provides the same three entry points, reached through
 // the `platform` alias: `get_state()`, `default_route()` and `home_router()`.
@@ -25,6 +27,10 @@ mod netdev_impl;
 
 #[cfg(bsd)]
 pub(super) mod bsd;
+// Also built under `cfg(test)` on Unix so the pure getifaddrs parsing tests
+// run on host machines, not just on Fuchsia.
+#[cfg(any(fuchsia, all(test, unix)))]
+mod fuchsia;
 #[cfg(illumos)]
 mod illumos;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -38,6 +44,8 @@ mod windows;
 
 #[cfg(bsd)]
 use self::bsd as platform;
+#[cfg(fuchsia)]
+use self::fuchsia as platform;
 #[cfg(illumos)]
 use self::illumos as platform;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -64,8 +72,9 @@ const IFF_UP: u32 = 0x1;
 /// Flags are collected from platform-specific sources:
 ///
 /// - **Linux/Android**: netlink `IFA_FLAGS` attribute (`IFA_F_*` from [`<linux/if_addr.h>`])
-/// - **macOS/iOS/FreeBSD/OpenBSD/NetBSD**: `SIOCGIFAFLAG_IN6` ioctl (`IN6_IFF_*`)
+/// - **macOS/iOS/tvOS/FreeBSD/OpenBSD/NetBSD**: `SIOCGIFAFLAG_IN6` ioctl (`IN6_IFF_*`)
 /// - **Windows**: `NL_DAD_STATE` and `NL_SUFFIX_ORIGIN` from `IP_ADAPTER_UNICAST_ADDRESS`
+/// - **Fuchsia**: `getifaddrs` does not report address flags, so all fields are `false`
 ///
 /// [`<linux/if_addr.h>`]: https://github.com/torvalds/linux/blob/master/include/uapi/linux/if_addr.h
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -435,6 +444,150 @@ fn prefixes_major_equal(a: impl Iterator<Item = IpNet>, b: impl Iterator<Item = 
     }
 }
 
+/// Builds the machine's [`State`] from an enumerated interface list.
+///
+/// Shared by the `netdev` and Fuchsia backends so both compute the same local
+/// addresses and connectivity flags.
+#[cfg(any(netdev, fuchsia))]
+async fn state_from_interfaces(ifaces: Vec<Interface>) -> State {
+    let local_addresses = local_addresses(&ifaces);
+
+    let mut interfaces = HashMap::new();
+    let mut have_v6 = false;
+    let mut have_v4 = false;
+
+    for iface in ifaces {
+        if iface.is_up() {
+            for pfx in iface.addrs() {
+                let addr = pfx.addr();
+                if addr.is_loopback() {
+                    continue;
+                }
+                have_v6 |= is_usable_v6(&addr);
+                have_v4 |= is_usable_v4(&addr);
+            }
+        }
+        interfaces.insert(iface.name().to_string(), iface);
+    }
+
+    let default_route_interface = default_route_interface().await;
+
+    State {
+        interfaces,
+        local_addresses,
+        have_v4,
+        have_v6,
+        is_expensive: false,
+        default_route_interface,
+        last_unsuspend: None,
+    }
+}
+
+/// Builds the machine's [`LocalAddresses`] from an enumerated interface list.
+///
+/// If there are no regular addresses it falls back to IPv4 link-local or IPv6
+/// unique-local addresses, because we know of environments where these are used
+/// with NAT to provide connectivity.
+#[cfg(any(netdev, fuchsia))]
+fn local_addresses(ifaces: &[Interface]) -> LocalAddresses {
+    const IFF_LOOPBACK: u32 = 0x8;
+
+    let mut loopback = Vec::new();
+    let mut regular4 = Vec::new();
+    let mut regular6 = Vec::new();
+    let mut linklocal4 = Vec::new();
+    let mut ula6 = Vec::new();
+
+    for iface in ifaces {
+        if !iface.is_up() {
+            // Skip down interfaces
+            continue;
+        }
+        let ifc_is_loopback = iface.flags & IFF_LOOPBACK != 0;
+
+        for pfx in iface.addrs() {
+            let ip = pfx.addr().to_canonical();
+
+            if ip.is_loopback() || ifc_is_loopback {
+                loopback.push(ip);
+            } else if is_link_local(ip) {
+                if ip.is_ipv4() {
+                    linklocal4.push(ip);
+                }
+
+                // We know of no cases where the IPv6 fe80:: addresses
+                // are used to provide WAN connectivity. It is also very
+                // common for users to have no IPv6 WAN connectivity,
+                // but their OS supports IPv6 so they have an fe80::
+                // address. We don't want to report all of those
+                // IPv6 LL to Control.
+            } else if ip.is_ipv6() && is_private(&ip) {
+                // Google Cloud Run uses NAT with IPv6 Unique
+                // Local Addresses to provide IPv6 connectivity.
+                ula6.push(ip);
+            } else if ip.is_ipv4() {
+                regular4.push(ip);
+            } else {
+                regular6.push(ip);
+            }
+        }
+    }
+
+    if regular4.is_empty() && regular6.is_empty() {
+        // if we have no usable IP addresses then be willing to accept
+        // addresses we otherwise wouldn't, like:
+        //   + 169.254.x.x (AWS Lambda uses NAT with these)
+        //   + IPv6 ULA (Google Cloud Run uses these with address translation)
+        regular4 = linklocal4;
+        regular6 = ula6;
+    }
+    let mut regular = regular4;
+    regular.extend(regular6);
+
+    regular.sort();
+    loopback.sort();
+
+    LocalAddresses { loopback, regular }
+}
+
+/// Reports whether `ip` is a usable IPv4 address which should have Internet connectivity.
+///
+/// Globally routable and private IPv4 addresses are always usable, and link-local
+/// 169.254.x.x addresses are in some environments.
+#[cfg(any(netdev, fuchsia))]
+fn is_usable_v4(ip: &IpAddr) -> bool {
+    ip.is_ipv4() && !ip.is_loopback()
+}
+
+/// Reports whether `ip` is a usable IPv6 address which should have Internet connectivity.
+///
+/// Globally routable IPv6 addresses are always usable, and Unique Local Addresses
+/// (fc00::/7) are in some environments used with address translation.
+///
+/// We consider all 2000::/3 addresses to be routable, which is the interpretation of
+/// <https://www.iana.org/assignments/ipv6-unicast-address-assignments/ipv6-unicast-address-assignments.xhtml>
+/// as well.  However this probably includes some addresses which should not be routed,
+/// e.g. documentation addresses.  See also
+/// <https://doc.rust-lang.org/std/net/struct.Ipv6Addr.html#method.is_global> for an
+/// alternative implementation which is both stricter and laxer in some regards.
+#[cfg(any(netdev, fuchsia))]
+fn is_usable_v6(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V6(ip) => {
+            // V6 Global1 2000::/3
+            let mask: u16 = 0b1110_0000_0000_0000;
+            let base: u16 = 0x2000;
+            let segment1 = ip.segments()[0];
+            if (base & mask) == (segment1 & mask) {
+                return true;
+            }
+
+            is_private_v6(ip)
+        }
+        IpAddr::V4(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,7 +628,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(illumos, ignore = "home_router is not implemented on illumos")]
+    #[cfg_attr(
+        any(illumos, fuchsia),
+        ignore = "home_router is not implemented on this platform"
+    )]
     async fn test_likely_home_router() {
         let home_router = HomeRouter::new().expect("missing home router");
         println!("home router: {home_router:#?}");
@@ -515,5 +671,23 @@ mod tests {
             vec![a1.clone(), a2.clone()].into_iter(),
             vec![a1.clone(), a2.clone(), a3.clone()].into_iter(),
         ));
+    }
+
+    #[cfg(any(netdev, fuchsia))]
+    #[test]
+    fn test_is_usable_v6() {
+        use std::net::Ipv6Addr;
+
+        let loopback = Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0x1);
+        assert!(!is_usable_v6(&loopback.into()));
+
+        let link_local = Ipv6Addr::new(0xfe80, 0, 0, 0, 0xcbc9, 0x6aff, 0x5b07, 0x4a9e);
+        assert!(!is_usable_v6(&link_local.into()));
+
+        let relay_use1 = Ipv6Addr::new(0x2a01, 0x4ff, 0xf0, 0xc4a1, 0, 0, 0, 0x1);
+        assert!(is_usable_v6(&relay_use1.into()));
+
+        let random_2603 = Ipv6Addr::new(0x2603, 0x3ff, 0xf1, 0xc3aa, 0x1, 0x2, 0x3, 0x1);
+        assert!(is_usable_v6(&random_2603.into()));
     }
 }
