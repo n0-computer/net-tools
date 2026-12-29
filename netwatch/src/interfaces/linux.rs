@@ -100,29 +100,58 @@ async fn default_route_proc() -> Result<Option<DefaultRouteDetails>, Error> {
     Ok(None)
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 mod android {
-    use tokio::process::Command;
+    use std::{process::Output, sync::Once, thread, time::Duration};
+
+    use tokio::{process::Command, runtime::Handle, sync::oneshot, time};
 
     use super::*;
+
+    /// How long the "ip route" command may take, from starting it to its exit.
+    #[cfg(target_os = "android")]
+    const IP_TIMEOUT: Duration = Duration::from_secs(3);
 
     /// Try find the default route by parsing the "ip route" command output.
     ///
     /// We use this on Android where /proc/net/route can be missing entries or have locked-down
     /// permissions.  See also comments in <https://github.com/tailscale/tailscale/pull/666>.
+    #[cfg(target_os = "android")]
     pub async fn default_route() -> Result<Option<DefaultRouteDetails>, Error> {
-        const IP_PATHS: &[&str] = &["/system/bin/ip", "/system/xbin/ip", "ip"];
-        for path in IP_PATHS {
-            let output = match Command::new(path)
-                .args(["route", "show", "table", "0"])
-                .kill_on_drop(true)
-                .output()
-                .await
-            {
-                Ok(output) => output,
-                Err(err) => {
-                    tracing::debug!(%path, ?err, "ip command not available, trying next");
+        const IP_PATHS: [&str; 3] = ["/system/bin/ip", "/system/xbin/ip", "ip"];
+        let commands = IP_PATHS.map(|path| {
+            let mut command = std::process::Command::new(path);
+            command.args(["route", "show", "table", "0"]);
+            command
+        });
+        default_route_from(commands, IP_TIMEOUT).await
+    }
+
+    /// Runs the first of `commands` that can be started and parses its output.
+    ///
+    /// A command that does not finish within `limit` yields no default route.
+    async fn default_route_from(
+        commands: impl IntoIterator<Item = std::process::Command>,
+        limit: Duration,
+    ) -> Result<Option<DefaultRouteDetails>, Error> {
+        for command in commands {
+            let program = command.get_program().to_owned();
+            let output = match time::timeout(limit, output(command)).await {
+                Ok(Ok(output)) => output,
+                Ok(Err(err)) => {
+                    tracing::debug!(?program, ?err, "ip command not available, trying next");
                     continue;
+                }
+                Err(_elapsed) => {
+                    static WARNED: Once = Once::new();
+                    WARNED.call_once(|| {
+                        tracing::warn!(
+                            ?program,
+                            ?limit,
+                            "ip command timed out, going on without a default route"
+                        )
+                    });
+                    return Ok(None);
                 }
             };
             let stdout = std::string::String::from_utf8_lossy(&output.stdout);
@@ -137,6 +166,83 @@ mod android {
                 "ip command not found at any known path"
             )
         }))
+    }
+
+    /// Like [`Command::output`], but can be cancelled while the command starts.
+    ///
+    /// Spawning blocks the calling thread until the child has called exec, and a
+    /// child can hang before that (seen with the ARM translator of the Android
+    /// emulator). So this spawns on a thread of its own, which is not joined,
+    /// not even when the runtime shuts down. The child is killed when the
+    /// returned future is dropped, or once spawning returns if that is later.
+    async fn output(command: std::process::Command) -> std::io::Result<Output> {
+        let mut command = Command::from(command);
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let runtime = Handle::current();
+        let (tx, rx) = oneshot::channel();
+        thread::Builder::new()
+            .name("netwatch-spawn".into())
+            .spawn(move || {
+                let _guard = runtime.enter();
+                // Fails if the caller gave up, which drops and so kills the child.
+                tx.send(command.spawn()).ok();
+            })?;
+        let child = rx.await.map_err(std::io::Error::other)??;
+        child.wait_with_output().await
+    }
+
+    #[cfg(all(test, unix))]
+    mod tests {
+        use std::{os::unix::process::CommandExt, time::Instant};
+
+        use super::*;
+
+        const TEST_LIMIT: Duration = Duration::from_millis(200);
+        /// Far above `TEST_LIMIT`, so that a loaded machine does not fail the test.
+        const TEST_DEADLINE: Duration = Duration::from_secs(5);
+        const HANG: Duration = Duration::from_secs(10);
+
+        fn shell(script: &str) -> std::process::Command {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", script]);
+            command
+        }
+
+        #[tokio::test]
+        async fn test_default_route_from_command() {
+            let command = shell("echo default via 10.0.2.2 dev radio0");
+            let route = default_route_from([command], TEST_DEADLINE).await;
+            assert_eq!(route.unwrap().unwrap().interface_name, "radio0");
+        }
+
+        #[tokio::test]
+        async fn test_default_route_command_hangs() {
+            let start = Instant::now();
+            let command = shell(&format!("exec sleep {}", HANG.as_secs()));
+            let route = default_route_from([command], TEST_LIMIT).await;
+            assert!(route.unwrap().is_none());
+            assert!(start.elapsed() < TEST_DEADLINE);
+        }
+
+        #[tokio::test]
+        async fn test_default_route_command_hangs_before_exec() {
+            let mut command = shell("echo default via 10.0.2.2 dev radio0");
+            // SAFETY: sleeping is async-signal-safe.
+            unsafe {
+                command.pre_exec(|| {
+                    thread::sleep(HANG);
+                    Ok(())
+                });
+            }
+            let start = Instant::now();
+            let route = default_route_from([command], TEST_LIMIT).await;
+            assert!(route.unwrap().is_none());
+            assert!(start.elapsed() < TEST_DEADLINE);
+        }
     }
 }
 
