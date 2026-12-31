@@ -210,7 +210,7 @@ mod tests {
                 NonZeroU16::new(9586).unwrap(),
                 Some(gateway),
                 None,
-                Duration::from_secs(15),
+                Duration::from_secs(1),
             ),
         )
         .await;
