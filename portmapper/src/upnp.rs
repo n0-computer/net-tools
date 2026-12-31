@@ -13,7 +13,7 @@ use super::Metrics;
 
 pub type Gateway = aigd::Gateway<aigd::tokio::Tokio>;
 
-use crate::{Protocol, defaults::UPNP_SEARCH_TIMEOUT as SEARCH_TIMEOUT};
+use crate::Protocol;
 
 /// Seconds we ask the router to maintain the port mapping. Use 2 hours for now.
 const PORT_MAPPING_LEASE_DURATION_SECONDS: u32 = 2 * 60 * 60;
@@ -65,6 +65,7 @@ impl Mapping {
         port: NonZeroU16,
         gateway: Option<Gateway>,
         preferred_port: Option<NonZeroU16>,
+        search_timeout: Duration,
     ) -> Result<Self, Error> {
         let local_addr = SocketAddrV4::new(local_addr, port.into());
 
@@ -73,7 +74,7 @@ impl Mapping {
             known_gateway
         } else {
             let mut opts = igd_next::SearchOptions::default();
-            opts.timeout = Some(SEARCH_TIMEOUT);
+            opts.timeout = Some(search_timeout);
             aigd::tokio::search_gateway(opts).await?
         };
 
@@ -150,11 +151,11 @@ impl Mapping {
 }
 
 /// Searches for UPnP gateways.
-pub async fn probe_available(metrics: &Arc<Metrics>) -> Option<Gateway> {
+pub async fn probe_available(metrics: &Arc<Metrics>, search_timeout: Duration) -> Option<Gateway> {
     metrics.upnp_probes.inc();
 
     let mut opts = igd_next::SearchOptions::default();
-    opts.timeout = Some(SEARCH_TIMEOUT);
+    opts.timeout = Some(search_timeout);
     let res = aigd::tokio::search_gateway(opts).await;
 
     match res {
@@ -209,6 +210,7 @@ mod tests {
                 NonZeroU16::new(9586).unwrap(),
                 Some(gateway),
                 None,
+                Duration::from_secs(1),
             ),
         )
         .await;

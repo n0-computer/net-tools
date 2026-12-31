@@ -79,11 +79,19 @@ impl Mapping {
         local_port: NonZeroU16,
         gateway: Option<upnp::Gateway>,
         external_port: Option<NonZeroU16>,
+        search_timeout: Duration,
     ) -> Result<Self, Error> {
-        upnp::Mapping::new(protocol, local_ip, local_port, gateway, external_port)
-            .await
-            .map(Self::Upnp)
-            .map_err(Error::from)
+        upnp::Mapping::new(
+            protocol,
+            local_ip,
+            local_port,
+            gateway,
+            external_port,
+            search_timeout,
+        )
+        .await
+        .map(Self::Upnp)
+        .map_err(Error::from)
     }
 
     /// Release the mapping.

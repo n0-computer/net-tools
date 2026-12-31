@@ -125,6 +125,11 @@ pub struct Config {
     pub enable_nat_pmp: bool,
     /// Whether to use UDP or TCP.
     pub protocol: Protocol,
+    /// Maximum duration of a UPnP gateway search. Defaults to 1 second.
+    ///
+    /// This covers the gateway's reply and the download of its two service descriptions.
+    /// Some home routers need several seconds for that.
+    pub upnp_search_timeout: Duration,
 }
 
 impl Default for Config {
@@ -135,6 +140,7 @@ impl Default for Config {
             enable_pcp: true,
             enable_nat_pmp: true,
             protocol: Protocol::Udp,
+            upnp_search_timeout: defaults::UPNP_SEARCH_TIMEOUT,
         }
     }
 }
@@ -291,12 +297,13 @@ impl Probe {
             enable_pcp,
             enable_nat_pmp,
             protocol: _,
+            upnp_search_timeout,
         } = config;
         let mut upnp_probing_task = util::MaybeFuture {
             inner: (enable_upnp && !upnp).then(|| {
                 let metrics = metrics.clone();
                 Box::pin(async move {
-                    upnp::probe_available(&metrics)
+                    upnp::probe_available(&metrics, upnp_search_timeout)
                         .await
                         .map(|addr| (addr, Instant::now()))
                 })
@@ -623,8 +630,10 @@ impl Service {
 
             // start a new mapping task to account for the new port if necessary
             self.get_mapping(external_addr);
-        } else if self.current_mapping.external().is_none() {
-            // if the local port has not changed, but there is no active mapping try to get one
+        } else if self.current_mapping.external().is_none() && self.mapping_task.is_none() {
+            // if the local port has not changed, but there is no active mapping try to get one.
+            // An attempt still in progress is left to finish: replacing it would restart the
+            // search, and a slow gateway would never get a mapping.
             self.get_mapping(None)
         }
     }
@@ -687,6 +696,7 @@ impl Service {
                     local_port,
                     gateway,
                     external_port,
+                    self.config.upnp_search_timeout,
                 );
 
                 Some(AbortOnDropHandle::new(tokio::spawn(
@@ -791,4 +801,25 @@ fn ip_and_gateway() -> Result<(Ipv4Addr, Ipv4Addr), ProbeError> {
     };
 
     Ok((local_ip, gateway))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request that arrives while a slow gateway is still being searched must not restart
+    /// the search.
+    #[tokio::test]
+    async fn repeated_request_keeps_the_mapping_attempt_in_progress() {
+        let (_tx, rx) = mpsc::channel(1);
+        let (mut service, _watcher) = Service::new(Config::default(), rx, Default::default());
+        let port = NonZeroU16::new(9586);
+        service.local_port = port;
+        service.mapping_task = Some(AbortOnDropHandle::new(tokio::spawn(std::future::pending())));
+
+        service.update_local_port(port).await;
+
+        assert_eq!(service.metrics.mapping_attempts.get(), 0, "no new attempt");
+        assert!(service.mapping_task.is_some());
+    }
 }
