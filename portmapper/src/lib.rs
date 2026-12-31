@@ -13,7 +13,7 @@ use n0_future::StreamExt;
 use netwatch::interfaces::HomeRouter;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::task::AbortOnDropHandle;
-use tracing::{Instrument, debug, info_span, trace};
+use tracing::{Instrument, debug, info, info_span, trace};
 
 mod current_mapping;
 mod mapping;
@@ -26,7 +26,11 @@ mod defaults {
     use std::time::Duration;
 
     /// Maximum duration a UPnP search can take before timing out.
-    pub(crate) const UPNP_SEARCH_TIMEOUT: Duration = Duration::from_secs(1);
+    ///
+    /// The search asks gateways to answer within 3 seconds (`MX: 3`) and then downloads
+    /// two documents from the gateway. Some home routers need about 2 seconds for each
+    /// request, which makes a successful search take 6 to 8 seconds.
+    pub(crate) const UPNP_SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
 
     /// Timeout to receive a response from a PCP server.
     pub(crate) const PCP_RECV_TIMEOUT: Duration = Duration::from_millis(500);
@@ -125,6 +129,9 @@ pub struct Config {
     pub enable_nat_pmp: bool,
     /// Whether to use UDP or TCP.
     pub protocol: Protocol,
+    /// How long a UPnP gateway search can take, from the first request until the gateway
+    /// is ready to use.
+    pub upnp_search_timeout: Duration,
 }
 
 impl Default for Config {
@@ -135,6 +142,7 @@ impl Default for Config {
             enable_pcp: true,
             enable_nat_pmp: true,
             protocol: Protocol::Udp,
+            upnp_search_timeout: defaults::UPNP_SEARCH_TIMEOUT,
         }
     }
 }
@@ -291,12 +299,13 @@ impl Probe {
             enable_pcp,
             enable_nat_pmp,
             protocol: _,
+            upnp_search_timeout,
         } = config;
         let mut upnp_probing_task = util::MaybeFuture {
             inner: (enable_upnp && !upnp).then(|| {
                 let metrics = metrics.clone();
                 Box::pin(async move {
-                    upnp::probe_available(&metrics)
+                    upnp::probe_available(&metrics, upnp_search_timeout)
                         .await
                         .map(|addr| (addr, Instant::now()))
                 })
@@ -449,6 +458,8 @@ pub struct Service {
     /// This task will be cancelled if a request to set the local port arrives before it's
     /// finished.
     mapping_task: Option<AbortOnDropHandle<Result<mapping::Mapping, mapping::Error>>>,
+    /// Whether the last mapping attempt failed and this was logged.
+    mapping_failure_reported: bool,
     /// Task probing the necessary protocols.
     ///
     /// Requests for a probe that arrive while this task is still in progress will receive the same
@@ -479,6 +490,7 @@ impl Service {
             current_mapping,
             full_probe,
             mapping_task: None,
+            mapping_failure_reported: false,
             probing_task: None,
             metrics,
         };
@@ -565,10 +577,20 @@ impl Service {
     ) {
         match result {
             Ok(Ok(mapping)) => {
+                let (_external_ip, external_port) = mapping::PortMapped::external(&mapping);
+                info!(external_port, "port mapping active");
+                self.mapping_failure_reported = false;
                 self.current_mapping.update(Some(mapping));
             }
             Ok(Err(e)) => {
-                debug!("failed to get a port mapping {e}");
+                // Callers ask again for as long as there is no mapping, so only the first
+                // failure in a row is logged above debug level.
+                if self.mapping_failure_reported {
+                    debug!("failed to get a port mapping: {e:#}");
+                } else {
+                    info!("failed to get a port mapping: {e:#}");
+                    self.mapping_failure_reported = true;
+                }
                 self.metrics.mapping_failures.inc();
             }
             Err(e) => {
@@ -623,8 +645,10 @@ impl Service {
 
             // start a new mapping task to account for the new port if necessary
             self.get_mapping(external_addr);
-        } else if self.current_mapping.external().is_none() {
-            // if the local port has not changed, but there is no active mapping try to get one
+        } else if self.current_mapping.external().is_none() && self.mapping_task.is_none() {
+            // if the local port has not changed, but there is no active mapping try to get one.
+            // An attempt still in progress is left to finish: replacing it would restart the
+            // search, and a slow gateway would never get a mapping.
             self.get_mapping(None)
         }
     }
@@ -687,6 +711,7 @@ impl Service {
                     local_port,
                     gateway,
                     external_port,
+                    self.config.upnp_search_timeout,
                 );
 
                 Some(AbortOnDropHandle::new(tokio::spawn(
@@ -791,4 +816,25 @@ fn ip_and_gateway() -> Result<(Ipv4Addr, Ipv4Addr), ProbeError> {
     };
 
     Ok((local_ip, gateway))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// iroh asks for a mapping again every 20 to 26 seconds. A request that arrives while a
+    /// slow gateway is still being searched must not restart the search.
+    #[tokio::test]
+    async fn repeated_request_keeps_the_mapping_attempt_in_progress() {
+        let (_tx, rx) = mpsc::channel(1);
+        let (mut service, _watcher) = Service::new(Config::default(), rx, Default::default());
+        let port = NonZeroU16::new(9586);
+        service.local_port = port;
+        service.mapping_task = Some(AbortOnDropHandle::new(tokio::spawn(std::future::pending())));
+
+        service.update_local_port(port).await;
+
+        assert_eq!(service.metrics.mapping_attempts.get(), 0, "no new attempt");
+        assert!(service.mapping_task.is_some());
+    }
 }
